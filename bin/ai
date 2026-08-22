@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""Local AI Copilot — unified CLI gateway to local llama.cpp servers.
+Text tasks -> :8000 (Qwen3.5-9B) | Vision tasks -> :8001 (Qwen3-VL-4B)
+Zero third-party deps (stdlib only)."""
+import sys, os, json, time, subprocess, urllib.request
+
+HOME = os.path.expanduser("~")
+PROMPTS = f"{HOME}/LocalAI/prompts"
+CFG_FILE = f"{HOME}/LocalAI/config.json"
+
+DEFAULT_CFG = {
+    "text_url": "http://127.0.0.1:8000",
+    "vision_url": "http://127.0.0.1:8001",
+    "text_model": "Qwen3.5-9B",
+    "vision_model": "qwen3-vl-4b-instruct",
+    "api_key": "local",
+    "temperature": 0.4,
+    "max_tokens": 2048,
+}
+
+TASKS = {
+    # name: (prompt_file, needs_vision, description)
+    "medtrans":   ("medical_translation.md", False, "医学翻译"),
+    "trans":      ("translation.md",         False, "精准翻译"),
+    "transzh":    ("trans_zh.md",            False, "译为中文"),
+    "transen":    ("trans_en.md",            False, "译为英文"),
+    "scipolish":  ("sci_polish.md",          False, "润色(中英通用)"),
+    "cnpolish":   ("chinese_polish.md",      False, "中文润色"),
+    "continue":   ("continue.md",            False, "续写"),
+    "expand":     ("expand.md",              False, "扩写"),
+    "shorten":    ("shorten.md",             False, "精简"),
+    "summarize":  ("summarize.md",           False, "总结"),
+    "explain":    ("explain.md",             False, "解释"),
+    "code":       ("coding.md",              False, "修改代码"),
+    "debug":      ("debug.md",               False, "Debug"),
+    "optprompt":  ("prompt_optimize.md",     False, "优化Prompt"),
+    "shot":       ("image_ocr.md",           "ocr", "截图翻译(系统OCR+Qwen)"),
+    "explain":    ("explain_term.md",        "web",  "名词解释(联网+文献)"),
+    "fig":        ("figure_analysis.md",     "ocr2",  "Figure解读(OCR文字层)"),
+    "table":      ("table_analysis.md",      "ocr2",  "Table解读(OCR文字层)"),
+}
+
+_cfg = load_cfg()
+_proxy_addr = _cfg.get("proxy_socks5", "127.0.0.1:10886")
+PROXY = ["--socks5-hostname", _proxy_addr] if _proxy_addr else []
+
+
+def _curl(url, timeout=12, proxy=True):
+    cmd = ["curl", "-s", "--max-time", str(timeout)] + (PROXY if proxy else []) + [url]
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5).stdout
+    except Exception:
+        return ""
+
+
+def wiki_summary(term):
+    from urllib.parse import quote
+    q = quote(term)
+    for lang in ("zh", "en"):
+        raw = _curl(f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{q}")
+        try:
+            j = json.loads(raw)
+            if j.get("extract"):
+                return f"【Wikipedia({lang})】{j.get('title', term)}：{j['extract']}"
+        except Exception:
+            pass
+    return ""
+
+
+def ddg_snippets(term):
+    from urllib.parse import quote
+    import re as _re, html as _html
+    raw = _curl(f"https://html.duckduckgo.com/html/?q={quote(term)}", timeout=15)
+    if not raw:
+        return ""
+    out = []
+    for c in raw.split("result__snippet")[1:]:
+        m = re.search(r">([^<]+)</a>", c) or re.search(r">(.*)</a>", c, _re.S)
+        if not m:
+            continue
+        s = _html.unescape(_re.sub(r"<[^>]+>", "", m.group(1))).strip()
+        if len(s) > 30:
+            out.append(s)
+        if len(out) == 4:
+            break
+    return "\n".join(f"【搜索{i+1}】{s}" for i, s in enumerate(out))
+
+
+def pubmed_abstracts(term):
+    from urllib.parse import quote
+    import re as _re
+    q = quote(term)
+    xml = _curl(f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term={q}&retmax=3&sort=relevance", proxy=False)
+    ids = _re.findall(r"<Id>(\d+)</Id>", xml)
+    if not ids:
+        return ""
+    txt = _curl(f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id={','.join(ids)}&rettype=abstract&retmode=text", timeout=20, proxy=False)
+    if not txt:
+        return ""
+    cut = txt.find("Author information")
+    if cut > 0:
+        txt = txt[:cut] + "\n..."
+    if len(txt) > 2400:
+        txt = txt[:2400] + "\n...(摘要截断)"
+    return f"【PubMed 近期文献】\n{txt}"
+
+
+def gather_context(term):
+    parts = []
+    w = wiki_summary(term)
+    if w:
+        parts.append(w)
+    d = ddg_snippets(term)
+    if d:
+        parts.append(d)
+    p = pubmed_abstracts(term)
+    if p:
+        parts.append(p)
+    if not parts:
+        return "[实时检索不可用，请基于自身知识解释并严守防幻觉规则：只陈述有把握的内容，不确定的省略或标[待核实]，不了解的直接说明]"
+    return "\n".join(parts)
+
+
+def run_web_explain(cfg, args):
+    term = get_input(args)
+    if not term:
+        sys.exit("无输入。用法: ai explain <名词>")
+    print("── 名词解释 · 并行检索中 ──", file=sys.stderr)
+    ctx = gather_context(term.strip())
+    chat(cfg, cfg["text_url"], cfg["text_model"], load_prompt("explain_term.md"),
+         f"名词：{term}\n\n{ctx}", max_tokens=1500, temperature=0.3)
+
+
+def load_cfg():
+    cfg = dict(DEFAULT_CFG)
+    if os.path.exists(CFG_FILE):
+        try:
+            cfg.update(json.load(open(CFG_FILE)))
+        except Exception:
+            pass
+    return cfg
+
+
+def get_input(args):
+    """Input priority: file args > stdin pipe > clipboard."""
+    if args:
+        texts = []
+        for p in args:
+            p = os.path.expanduser(p)
+            texts.append(open(p, encoding="utf-8").read() if os.path.exists(p) else p)
+        return "\n\n".join(texts)
+    if not sys.stdin.isatty():
+        data = sys.stdin.read().strip()
+        if data:
+            return data
+    try:
+        clip = subprocess.run(["pbpaste"], capture_output=True, text=True, timeout=5).stdout.strip()
+        if clip:
+            return clip
+    except Exception:
+        pass
+    return None
+
+
+def chat(cfg, base_url, model, system, user, image_b64=None, max_tokens=None,
+         temperature=None, think=False):
+    """Stream chat completion; returns full content. Prints tokens as they arrive."""
+    url = f"{base_url}/v1/chat/completions"
+    content = [{"type": "text", "text": user}]
+    if image_b64:
+        content.append({"type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{image_b64}"}})
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": content} if image_b64 else {"role": "user", "content": user},
+        ],
+        "temperature": cfg.get("temperature", 0.4) if temperature is None else temperature,
+        "chat_template_kwargs": {"enable_thinking": bool(think)},
+        "stream": True,
+    }
+    # token budget: thinking mode gets a larger but still capped allowance
+    if think:
+        payload["max_tokens"] = max_tokens or cfg.get("think_max_tokens", 4096)
+    else:
+        payload["max_tokens"] = max_tokens or cfg.get("max_tokens", 2048)
+    # anti-degeneration: small models can loop; penalize repeats
+    payload["frequency_penalty"] = cfg.get("frequency_penalty", 0.4)
+    payload["presence_penalty"] = cfg.get("presence_penalty", 0.2)
+    req = urllib.request.Request(url, json.dumps(payload).encode(),
+                                 {"Content-Type": "application/json",
+                                  "Authorization": f"Bearer {cfg.get('api_key','local')}"})
+    out = []
+    started = False
+    t0 = time.time()
+    timeout_sec = cfg.get("timeout_sec", 300)
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout_sec)
+        for raw in resp:
+            if time.time() - t0 > timeout_sec:
+                print(f"\n[wall-clock limit {timeout_sec}s reached, truncated]", file=sys.stderr)
+                break
+            line = raw.decode("utf-8", "ignore").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                delta = json.loads(data)["choices"][0]["delta"]
+            except (KeyError, IndexError, json.JSONDecodeError):
+                continue
+            tok = delta.get("content") or ""
+            if not tok and not started and delta.get("reasoning_content"):
+                continue  # skip leading thinking silently
+            if tok:
+                if not started:
+                    print()
+                    started = True
+                sys.stdout.write(tok)
+                sys.stdout.flush()
+                out.append(tok)
+        print(f"\n[{time.time()-t0:.1f}s]", file=sys.stderr)
+        return "".join(out)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "ignore")[:300]
+        sys.exit(f"API error {e.code}: {body}")
+    except Exception as e:
+        sys.exit(f"中断: {e} (超时上限 {timeout_sec}s，可在 ~/LocalAI/config.json 调整)")
+
+
+def load_prompt(fname):
+    path = os.path.join(PROMPTS, fname)
+    return open(path, encoding="utf-8").read()
+
+
+def run_text_task(cfg, task_key, args):
+    fname, _, desc = TASKS[task_key]
+    think = "--think" in args
+    args = [a for a in args if a != "--think"]
+    user = get_input(args)
+    if not user:
+        sys.exit(f"无输入。用法: ai {task_key} <文本或文件> | 管道 | 剪贴板")
+    print(f"── {desc} ──", file=sys.stderr)
+    chat(cfg, cfg["text_url"], cfg["text_model"], load_prompt(fname), user, think=think)
+
+
+def ocr_image(path):
+    r = subprocess.run([f"{HOME}/LocalAI/bin/ocr", path], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    return r.stdout.strip()
+
+
+def take_screenshot():
+    out = f"{HOME}/LocalAI/logs/screenshot_{int(time.time())}.png"
+    r = subprocess.run(["screencapture", "-x", "-i", out])
+    if r.returncode != 0 or not os.path.exists(out):
+        sys.exit("截图取消或失败")
+    return out
+
+
+def pick_image(args):
+    if args:
+        p = os.path.expanduser(args[0])
+        if os.path.exists(p):
+            return p
+        sys.exit(f"文件不存在: {p}")
+    if not sys.stdin.isatty():
+        return None
+    latest = sorted(os.popen(f"ls -t {HOME}/Desktop/*.png {HOME}/Downloads/*.png 2>/dev/null").read().split())
+    return latest[-1] if latest else None
+
+
+def run_shot(cfg, args):
+    """Screenshot -> macOS OCR -> Qwen translate/fix."""
+    img = pick_image(args) or take_screenshot()
+    print(f"── 截图翻译 [{os.path.basename(img)}] ──", file=sys.stderr)
+    ocr_text = ocr_image(img)
+    if not ocr_text:
+        sys.exit("系统OCR失败（可能全是图形内容），请改用: ai fig")
+    system = load_prompt("image_ocr.md")
+    user = (f"以下是macOS系统OCR从截图中提取的原始文字（可能有识别错误如 Cl/CI 混淆、断行）。"
+            f"请校对还原为正确文本，然后翻译成中文。\n\n--- OCR原文 ---\n{ocr_text}")
+    chat(cfg, cfg["text_url"], cfg["text_model"], system, user)
+
+
+def run_vision_task(cfg, task_key, args):
+    """OCR-based figure/table analysis: system OCR -> 9B interprets extracted text.
+    Honest limitation: sees TEXT only, not graphical elements."""
+    fname, _, desc = TASKS[task_key]
+    img = pick_image(args) or take_screenshot()
+    print(f"── {desc} [{os.path.basename(img)}] ──", file=sys.stderr)
+    ocr_text = ocr_image(img)
+    if not ocr_text:
+        sys.exit("OCR未提取到文字。当前配置无视觉模型，无法分析纯图形元素（曲线/色块等）。")
+    system = load_prompt(fname) + (
+        "\n\n## IMPORTANT\nYou receive ONLY the text extracted by OCR from this image. "
+        "You CANNOT see graphical elements (curves, colors, shapes). "
+        "Base analysis strictly on the extracted text; explicitly note what visual "
+        "information is missing instead of guessing.")
+    user = f"[System-OCR extracted text]:\n{ocr_text}"
+    chat(cfg, cfg["text_url"], cfg["text_model"], system, user,
+         max_tokens=1500, temperature=0.2)
+
+
+def menu(cfg):
+    keys = list(TASKS.keys())
+    print("\n Local AI Copilot ─ Qwen @ localhost\n" + "=" * 36)
+    for i, k in enumerate(keys, 1):
+        _, vision, desc = TASKS[k]
+        tag = " [img]" if vision else ""
+        print(f" {i:2d}. {desc}{tag}")
+    print("=" * 36)
+    try:
+        n = int(input(" 选择> ").strip())
+    except (ValueError, EOFError, KeyboardInterrupt):
+        sys.exit(0)
+    if not 1 <= n <= len(keys):
+        sys.exit("无效选择")
+    k = keys[n - 1]
+    vision_mode = TASKS[k][1]
+    if vision_mode == "ocr2":
+        run_vision_task(cfg, k, [])
+    elif vision_mode == "ocr":
+        run_shot(cfg, [])
+    elif vision_mode == "web":
+        term = input(" 名词: ").strip()
+        run_web_explain(cfg, [term] if term else [])
+    else:
+        txt = input(" 输入(空行结束):\n").strip()
+        run_text_task(cfg, k, [txt] if txt else [])
+
+
+def main():
+    cfg = load_cfg()
+    args = sys.argv[1:]
+    if not args or args[0] in ("menu", "-m", "--menu"):
+        menu(cfg)
+    elif args[0] in ("-h", "--help"):
+        print(__doc__)
+        print("Usage: ai <task> [input|file]\n"
+              "Tasks: " + ", ".join(f"{k}({v[2]})" for k, v in TASKS.items()) +
+              "\n       ai menu  |  ai ask <question>")
+    elif args[0] == "ask":
+        think = "--think" in args
+        rest = [a for a in args[1:] if a != "--think"]
+        q = " ".join(rest) or get_input([])
+        if not q:
+            sys.exit("no question")
+        chat(cfg, cfg["text_url"], cfg["text_model"],
+             "You are a helpful assistant.", q, think=think)
+    elif args[0] in TASKS:
+        k = args[0]
+        rest = args[1:]
+        mode = TASKS[k][1]
+        if mode == "ocr2":
+            run_vision_task(cfg, k, rest)
+        elif mode == "ocr":
+            run_shot(cfg, rest)
+        elif mode == "web":
+            run_web_explain(cfg, rest)
+        else:
+            run_text_task(cfg, k, rest)
+    else:
+        sys.exit(f"未知任务: {args[0]}\n运行 ai --help 查看")
+
+
+if __name__ == "__main__":
+    main()
