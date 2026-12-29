@@ -1,0 +1,23 @@
+name: Command line and macOS build
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline command routing tests
+        run: |
+          python3 bin/ai --help
+          python3 -m unittest discover -s tests -p 'test_*.py'
+      - name: Compile the hotkey app and OCR helper without launching either
+        run: |
+          swiftc -O bin/copilot.swift -o "$RUNNER_TEMP/copilot"
+          swiftc -O bin/ocr.swift -o "$RUNNER_TEMP/ocr"

@@ -3,15 +3,18 @@ import Carbon.HIToolbox
 
 // Local AI Copilot — floating result panel
 // Hotkeys: Ctrl+Option+Z 译中 | Ctrl+Option+Y 译英 | Ctrl+Option+P SCI润色 | Ctrl+Option+E 扩写
+//          Ctrl+Option+S 名词解释(先确认：默认本地 explain.md；可选单次联网) | Ctrl+Option+O 截图翻译
 // Flow: Cmd+C captures selection -> localhost:8000 Qwen -> floating panel near cursor
 //       panel stays until you copy the result (or press Esc / click elsewhere)
+// 网络说明：仅 S 键在用户于确认框显式点按「联网检索一次」时联网，且仅本次有效，
+//       仅向 Wikipedia / DuckDuckGo / PubMed 发送所选词语本身；其余任务不做网页检索，推理仍会调用配置的模型端点
 
 let TASKS: [Int: (String, String)] = [
     1: ("trans_zh.md",    "译为中文"),
     2: ("sci_polish.md",  "润色"),
     3: ("expand.md",      "扩写"),
     4: ("trans_en.md",    "译为英文"),
-    5: ("explain_term.md", "名词解释"),
+    5: ("explain.md",      "名词解释"),
     6: ("image_ocr.md",   "截图翻译"),
 ]
 
@@ -319,14 +322,102 @@ func showPanel(text: String, title: String) {
     tv.scrollRangeToVisible(NSRange(location: 0, length: 0))
 }
 
+enum ExplainChoice { case local, web, cancel }
+
+// S 键确认浮窗：主线程展示、nonactivating 不抢焦点（保证确认后仍能抓取原文选区）。
+// 默认本地解释；联网仅限用户显式点按「联网检索一次」且仅本次有效；Esc/点击面板外=取消。
+func confirmExplainMode(done: @escaping (ExplainChoice) -> Void) {
+    DispatchQueue.main.async {
+        closePanel()
+        let width: CGFloat = 460, height: CGFloat = 200
+        let mouse = NSEvent.mouseLocation
+        let screens = NSScreen.screens
+        let vis = screens.first { $0.frame.contains(mouse) }?.visibleFrame ?? screens[0].visibleFrame
+        var x = mouse.x + 24
+        var y = mouse.y - height - 16
+        x = min(max(vis.minX + 8, x), vis.maxX - width - 8)
+        y = min(max(vis.minY + 8, y), vis.maxY - height - 8)
+        let panel = NSPanel(contentRect: NSRect(x: x, y: y, width: width, height: height),
+                            styleMask: [.titled, .nonactivatingPanel, .utilityWindow],
+                            backing: .buffered, defer: false)
+        panel.title = "名词解释 · 请确认"
+        panel.level = .floating
+        panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.hidesOnDeactivate = false
+        panel.appearance = NSAppearance(named: .vibrantDark)
+
+        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        stack.orientation = .vertical
+        stack.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+        stack.spacing = 10
+
+        let msg = NSTextField(labelWithString: "默认使用配置的模型解释，不检索网页。模型端点默认为本机。\n联网选项仅本次生效：向 Wikipedia、DuckDuckGo、PubMed 发送单行短词（最多 50 字符）。")
+        msg.font = NSFont.systemFont(ofSize: 12)
+        msg.preferredMaxLayoutWidth = width - 20
+
+        let btnRow = NSStackView()
+        btnRow.orientation = .horizontal
+        btnRow.spacing = 8
+        let localBtn = BlockButton("本地解释")
+        let webBtn = BlockButton("联网检索一次")
+        let cancelBtn = BlockButton("取消")
+        localBtn.onClick = { closePanel(); done(.local) }
+        webBtn.onClick = { closePanel(); done(.web) }
+        cancelBtn.onClick = { closePanel(); done(.cancel) }
+        cancelBtn.keyEquivalent = "\u{1b}"
+        btnRow.addArrangedSubview(NSView()) // spacer pushes right
+        btnRow.addArrangedSubview(cancelBtn)
+        btnRow.addArrangedSubview(webBtn)
+        btnRow.addArrangedSubview(localBtn)
+
+        stack.addArrangedSubview(msg)
+        stack.addArrangedSubview(btnRow)
+        panel.contentView = stack
+
+        escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+            if e.keyCode == 53 { closePanel(); done(.cancel); return nil }
+            return e
+        }
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { _ in
+            guard let p = activePanel else { return }
+            let loc = NSEvent.mouseLocation
+            if !p.frame.insetBy(dx: -4, dy: -4).contains(loc) { closePanel(); done(.cancel) }
+        }
+
+        activePanel = panel
+        panel.orderFrontRegardless()
+    }
+}
+
 func trigger(hotkeyID: Int) {
     guard let (file, label) = TASKS[hotkeyID] else { return }
+    if hotkeyID == 5 {
+        // 名词解释：先主线程明确确认，再执行；取消则不抓取、不联网、不记录
+        confirmExplainMode { choice in
+            switch choice {
+            case .cancel:
+                break
+            case .local:
+                logLine("hotkey=5 task=explain mode=local")
+                runTask(hotkeyID: hotkeyID, file: "explain.md", label: label, needsWeb: false)
+            case .web:
+                logLine("hotkey=5 task=explain mode=web-once")
+                runTask(hotkeyID: hotkeyID, file: "explain_term.md", label: label, needsWeb: true)
+            }
+        }
+        return
+    }
+    runTask(hotkeyID: hotkeyID, file: file, label: label, needsWeb: false)
+}
+
+func runTask(hotkeyID: Int, file: String, label: String, needsWeb: Bool) {
     // 立即出浮窗反馈，不让用户干等
     let initialMsg: String
     switch file {
-    case "image_ocr.md":   initialMsg = "⏳ 请框选截图区域…（按 Esc 取消）"
+    case "image_ocr.md":    initialMsg = "⏳ 请框选截图区域…（按 Esc 取消）"
     case "explain_term.md": initialMsg = "⏳ 检索网络与文献资料…"
-    default:               initialMsg = "⏳ 抓取选中文本中…"
+    default:                initialMsg = "⏳ 抓取选中文本中…"
     }
     DispatchQueue.main.async {
         showPanel(text: initialMsg, title: "\(label) · 工作中")
@@ -346,7 +437,7 @@ func trigger(hotkeyID: Int) {
             let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             let errMsg = String(data: errData, encoding: .utf8) ?? ""
             let exists = FileManager.default.fileExists(atPath: tmp)
-            logLine("hotkey=\(hotkeyID) task=\(file) shot exit=\(cap.terminationStatus) exists=\(exists) err=[\(errMsg.prefix(200))]")
+            logLine("hotkey=\(hotkeyID) task=\(file) shot exit=\(cap.terminationStatus) exists=\(exists)")
             if !exists {
                 DispatchQueue.main.async {
                     showPanel(text: "截图失败（exit=\(cap.terminationStatus)）\(errMsg.isEmpty ? "" : "：\(errMsg)")\n请检查 系统设置→隐私与安全性→屏幕录制 是否已添加 copilot",
@@ -366,7 +457,7 @@ func trigger(hotkeyID: Int) {
         }
         let selOK = !sel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if file != "image_ocr.md" {
-            logLine("hotkey=\(hotkeyID) task=\(file) captured=\(selOK) len=\(sel.count) preview=[\(sel.prefix(30))]")
+            logLine("hotkey=\(hotkeyID) task=\(file) captured=\(selOK) len=\(sel.count)")
         } else {
             logLine("hotkey=\(hotkeyID) task=\(file) ocr len=\(sel.count)")
         }
@@ -375,11 +466,17 @@ func trigger(hotkeyID: Int) {
                 showPanel(text: "未捕获到选中文本。\n请先选中文字，再按快捷键。", title: label)
                 return
             }
-            let needsWeb = file == "explain_term.md"
             showPanel(text: needsWeb ? "⏳ 并行检索网络与文献资料…" : "⏳ 本地推理中…（Qwen3.5-9B，通常 5~40 秒）",
                       title: "\(label) · 推理中")
             var userText = sel
             if needsWeb {
+                let sel = sel.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard sel.count <= 50, sel.utf8.count <= 200,
+                      sel.rangeOfCharacter(from: .newlines) == nil,
+                      !sel.contains("/"), !sel.contains("\\"), !sel.hasPrefix("~") else {
+                    showPanel(text: "未发送。联网只接受单行短词（最多 50 字符），请勿选择文件路径。", title: label)
+                    return
+                }
                 let ctx = gatherContext(term: sel)
                 logLine("web context len=\(ctx.count)")
                 userText = "名词：\(sel)\n\n\(ctx)"
@@ -412,7 +509,7 @@ func registerHotkeys() {
         (2, UInt32(kVK_ANSI_P)), // Ctrl+Opt+P 润色
         (3, UInt32(kVK_ANSI_E)), // Ctrl+Opt+E 扩写
         (4, UInt32(kVK_ANSI_Y)), // Ctrl+Opt+Y 译英
-        (5, UInt32(kVK_ANSI_S)), // Ctrl+Opt+S 名词解释(联网+文献双通道)
+        (5, UInt32(kVK_ANSI_S)), // Ctrl+Opt+S 名词解释(先确认：默认本地，可选单次联网)
         (6, UInt32(kVK_ANSI_O)), // Ctrl+Opt+O 截图翻译
     ]
     for (i, kc) in keys {
@@ -434,7 +531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                               action: nil, keyEquivalent: "")
         head.isEnabled = false
         m.addItem(head)
-        for (key, name) in [("Z", "译为中文"), ("Y", "译为英文"), ("P", "润色"), ("E", "扩写"), ("S", "名词解释(联网+文献)"), ("O", "截图翻译")] {
+        for (key, name) in [("Z", "译为中文"), ("Y", "译为英文"), ("P", "润色"), ("E", "扩写"), ("S", "名词解释(默认本地·可选联网)"), ("O", "截图翻译")] {
             let it = NSMenuItem(title: "⌃⌥\(key)  \(name)", action: nil, keyEquivalent: "")
             it.isEnabled = false
             m.addItem(it)

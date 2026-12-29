@@ -1,15 +1,15 @@
 ---
 name: local-ai-copilot
 description: |
-  在 Apple Silicon Mac 上部署完全本地运行的 AI Copilot：Qwen 浮窗快捷键（翻译/润色/扩写/
-  联网名词解释/截图OCR）、终端 ai 命令、Prompt 库、launchd 服务托管。
-  零云端 AI API，推理全部在 localhost。当用户想要搭建本地 AI 助手、快捷键调用本地大模型、
+  在 Apple Silicon Mac 上部署默认本地推理的 AI Copilot：Qwen 浮窗快捷键（翻译/润色/扩写/
+  名词解释（默认本地、可选单次联网）/截图OCR）、终端 ai 命令、Prompt 库、launchd 服务托管。
+  默认由 localhost 提供模型推理。当用户想要搭建本地 AI 助手、快捷键调用本地大模型、
   或提到 local-ai-copilot / LocalAI / 本地copilot 时使用本 skill。
 ---
 
 # Local AI Copilot
 
-基于 llama.cpp (OpenAI 兼容 API) 的 macOS 全本地 AI 工作流。本 skill 指导完成从零部署。
+基于 llama.cpp (OpenAI 兼容 API) 的 macOS 本地优先 AI 工作流。本 skill 指导完成从零部署。
 
 ## 前置条件
 
@@ -21,7 +21,7 @@ description: |
 ## 安装流程
 
 ```bash
-git clone https://github.com/OWNER/local-ai-copilot.git
+git clone https://github.com/Potato-AI0815/local-ai-copilot.git
 cd local-ai-copilot
 ./install.sh --model /path/to/model.gguf [--llama-server /path/to/llama-server] [--port 8000]
 ```
@@ -46,7 +46,7 @@ install.sh 自动完成：目录创建 → 文件分发 → swiftc 编译 OCR �
 | Ctrl+Opt+Y | 译为英文 | 本地 |
 | Ctrl+Opt+P | 通用润色 | 本地 |
 | Ctrl+Opt+E | 扩写 | 本地 |
-| Ctrl+Opt+S | 名词解释 | Wikipedia/DDG(代理) ∥ PubMed(直连) 并行 |
+| Ctrl+Opt+S | 名词解释 | 默认本地 explain.md；确认框可选单次联网（Wikipedia/DDG(代理) ∥ PubMed(直连)） |
 | Ctrl+Opt+O | 截图翻译 | macOS Vision OCR + Qwen 校对 |
 
 浮窗即时反馈工作状态；结果点「📋 复制并关闭」进剪贴板。
@@ -56,7 +56,8 @@ install.sh 自动完成：目录创建 → 文件分发 → swiftc 编译 OCR �
 ```bash
 ai menu                  # 交互菜单
 echo "text" | ai medtrans
-ai explain CRISPR        # 名词解释(同 S 键)
+ai explain <文本>        # 本地解释（explain.md，不联网；支持文件/管道/剪贴板输入）
+ai explain-web <名词>    # 显式联网查词（仅单行短词；拒绝文件路径，绝不读取管道/剪贴板）
 ai shot [图片]           # 截图OCR翻译
 ai ask "问题" --think    # 深度思考模式(有token预算)
 ```
@@ -67,7 +68,7 @@ ai ask "问题" --think    # 深度思考模式(有token预算)
 |---|---|
 | text_url / text_model | llama-server 地址与模型别名 |
 | api_key | llama-server 的 api-key |
-| proxy_socks5 | SOCKS5 代理地址，置空 "" 禁用联网通道 |
+| proxy_socks5 | SOCKS5 代理地址，置空 "" 关闭 SOCKS5 代理，仍可直连 |
 | max_tokens / think_max_tokens | 输出预算（防失控双保险之一） |
 | timeout_sec | 墙钟超时 |
 | frequency_penalty | 防复读 |
@@ -77,10 +78,16 @@ ai ask "问题" --think    # 深度思考模式(有token预算)
 - 改 copilot.swift 后运行 `~/LocalAI/bin/rebuild.sh`（编译+签名+重启一条龙）
 - 建议自建自签名证书 `copilot-local`（钥匙串→证书助理），使 TCC 授权跨重编译有效；
   若签名报 errSecInternalComponent，需解锁钥匙串分区列表（见 README）
-- 日志：`~/LocalAI/logs/copilot.log`（每次按键捕获内容）、`llamaserver.err`
+- 日志：`~/LocalAI/logs/copilot.log`（仅记录任务名、长度与模式，不记录选中文本预览与报错原文）、`llamaserver.err`
 - 权限失效排查顺序：辅助功能 → 屏幕录制 → 重启服务
+
+## 网络、推理端点与迁移 / Network, endpoints & migration
+
+默认模型端点为 http://127.0.0.1:8000 和 http://127.0.0.1:8001。只在明确选择联网查词时向 Wikipedia、DuckDuckGo 和 PubMed 发送单行短词，最多 50 个字符。远程模型端点会接收推理内容。迁移时核对 config.json，重新编译签名并授予所需权限。
+
+Inference defaults to localhost. Remote endpoints receive model inputs. Explicit web lookup sends a single short term to Wikipedia, DuckDuckGo and PubMed. Migration requires reviewing config.json, rebuilding the app and granting permissions again.
 
 ## 设计原则
 
-本地优先（推理零云端）；模块化（任何 OpenAI 兼容后端可替换）；低资源（16GB 适配）；
-安全（论文草稿/临床数据不出机器，检索只上传名词本身）。
+默认本地推理；模块化（任何 OpenAI 兼容后端可替换）；低资源（16GB 适配）；
+不要在联网查词中输入敏感信息。涉及隐私时须先确认模型端点位于本机。

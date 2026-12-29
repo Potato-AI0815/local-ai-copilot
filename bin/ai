@@ -30,19 +30,15 @@ TASKS = {
     "expand":     ("expand.md",              False, "扩写"),
     "shorten":    ("shorten.md",             False, "精简"),
     "summarize":  ("summarize.md",           False, "总结"),
-    "explain":    ("explain.md",             False, "解释"),
+    "explain":    ("explain.md",             False, "解释(本地)"),
     "code":       ("coding.md",              False, "修改代码"),
     "debug":      ("debug.md",               False, "Debug"),
     "optprompt":  ("prompt_optimize.md",     False, "优化Prompt"),
     "shot":       ("image_ocr.md",           "ocr", "截图翻译(系统OCR+Qwen)"),
-    "explain":    ("explain_term.md",        "web",  "名词解释(联网+文献)"),
+    "explain-web": ("explain_term.md",       "web",  "名词解释(显式联网+文献)"),
     "fig":        ("figure_analysis.md",     "ocr2",  "Figure解读(OCR文字层)"),
     "table":      ("table_analysis.md",      "ocr2",  "Table解读(OCR文字层)"),
 }
-
-_cfg = load_cfg()
-_proxy_addr = _cfg.get("proxy_socks5", "127.0.0.1:10886")
-PROXY = ["--socks5-hostname", _proxy_addr] if _proxy_addr else []
 
 
 def _curl(url, timeout=12, proxy=True):
@@ -75,7 +71,7 @@ def ddg_snippets(term):
         return ""
     out = []
     for c in raw.split("result__snippet")[1:]:
-        m = re.search(r">([^<]+)</a>", c) or re.search(r">(.*)</a>", c, _re.S)
+        m = _re.search(r">([^<]+)</a>", c) or _re.search(r">(.*)</a>", c, _re.S)
         if not m:
             continue
         s = _html.unescape(_re.sub(r"<[^>]+>", "", m.group(1))).strip()
@@ -121,12 +117,33 @@ def gather_context(term):
     return "\n".join(parts)
 
 
-def run_web_explain(cfg, args):
-    term = get_input(args)
+WEB_TERM_MAX = 50  # 联网查词仅限单行短词
+
+
+def validate_web_term(raw):
+    """explain-web 只接受显式给出的单行短词；拒绝文件路径、多行、过长与一切隐式输入。"""
+    term = raw.strip()
     if not term:
-        sys.exit("无输入。用法: ai explain <名词>")
-    print("── 名词解释 · 并行检索中 ──", file=sys.stderr)
-    ctx = gather_context(term.strip())
+        sys.exit("无输入。用法: ai explain-web <名词>（仅单行短词）")
+    if "\n" in term or "\r" in term:
+        sys.exit("拒绝：联网查词仅限单行短词，请勿传入多行文本")
+    if len(term) > WEB_TERM_MAX:
+        sys.exit(f"拒绝：词语过长（>{WEB_TERM_MAX} 字符），联网查词仅限短词")
+    expanded = os.path.expanduser(term)
+    if os.path.exists(expanded):
+        sys.exit(f"拒绝：{term!r} 是本地已存在路径，联网查词不会读取本地文件")
+    if os.path.isabs(expanded) or term.startswith("~") or "/" in term or "\\" in term:
+        sys.exit("拒绝：输入看起来像文件路径；联网查词只接受纯词语")
+    return term
+
+
+def run_web_explain(cfg, args):
+    # 仅显式命令行参数：绝不回退到文件/管道/剪贴板，避免无意识联网上传
+    if not args:
+        sys.exit("用法: ai explain-web <名词>（必须显式给出单行短词；不会读取管道/剪贴板/文件）")
+    term = validate_web_term(" ".join(args))
+    print("── 名词解释 · 联网检索中（Wikipedia/DDG/PubMed，仅上传该词）──", file=sys.stderr)
+    ctx = gather_context(term)
     chat(cfg, cfg["text_url"], cfg["text_model"], load_prompt("explain_term.md"),
          f"名词：{term}\n\n{ctx}", max_tokens=1500, temperature=0.3)
 
@@ -135,10 +152,17 @@ def load_cfg():
     cfg = dict(DEFAULT_CFG)
     if os.path.exists(CFG_FILE):
         try:
-            cfg.update(json.load(open(CFG_FILE)))
+            with open(CFG_FILE, encoding="utf-8") as stream:
+                cfg.update(json.load(stream))
         except Exception:
             pass
     return cfg
+
+
+# 模块级配置必须在 load_cfg 定义之后求值（原先置于定义之前会导致启动 NameError）
+_cfg = load_cfg()
+_proxy_addr = _cfg.get("proxy_socks5", "127.0.0.1:10886")
+PROXY = ["--socks5-hostname", _proxy_addr] if _proxy_addr else []
 
 
 def get_input(args):
@@ -147,7 +171,11 @@ def get_input(args):
         texts = []
         for p in args:
             p = os.path.expanduser(p)
-            texts.append(open(p, encoding="utf-8").read() if os.path.exists(p) else p)
+            if os.path.isfile(p):
+                with open(p, encoding="utf-8") as stream:
+                    texts.append(stream.read())
+            else:
+                texts.append(p)
         return "\n\n".join(texts)
     if not sys.stdin.isatty():
         data = sys.stdin.read().strip()
@@ -232,7 +260,8 @@ def chat(cfg, base_url, model, system, user, image_b64=None, max_tokens=None,
 
 def load_prompt(fname):
     path = os.path.join(PROMPTS, fname)
-    return open(path, encoding="utf-8").read()
+    with open(path, encoding="utf-8") as stream:
+        return stream.read()
 
 
 def run_text_task(cfg, task_key, args):
@@ -310,7 +339,7 @@ def menu(cfg):
     print("\n Local AI Copilot ─ Qwen @ localhost\n" + "=" * 36)
     for i, k in enumerate(keys, 1):
         _, vision, desc = TASKS[k]
-        tag = " [img]" if vision else ""
+        tag = " [img]" if vision in ("ocr", "ocr2") else (" [net]" if vision == "web" else "")
         print(f" {i:2d}. {desc}{tag}")
     print("=" * 36)
     try:
@@ -326,7 +355,7 @@ def menu(cfg):
     elif vision_mode == "ocr":
         run_shot(cfg, [])
     elif vision_mode == "web":
-        term = input(" 名词: ").strip()
+        term = input(" 名词(单行短词；将联网检索Wikipedia/DDG/PubMed，仅上传该词): ").strip()
         run_web_explain(cfg, [term] if term else [])
     else:
         txt = input(" 输入(空行结束):\n").strip()
@@ -342,7 +371,9 @@ def main():
         print(__doc__)
         print("Usage: ai <task> [input|file]\n"
               "Tasks: " + ", ".join(f"{k}({v[2]})" for k, v in TASKS.items()) +
-              "\n       ai menu  |  ai ask <question>")
+              "\n       ai menu  |  ai ask <question>" +
+              "\n  explain=纯本地解释(explain.md，不联网)；explain-web <名词>=显式联网查词"
+              "（仅单行短词，拒绝文件路径/管道/剪贴板隐式输入）")
     elif args[0] == "ask":
         think = "--think" in args
         rest = [a for a in args[1:] if a != "--think"]
